@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -257,6 +258,34 @@ func TestReportFindingLocationTooLong(t *testing.T) {
 	}
 }
 
+func TestReportFindingMethodToken(t *testing.T) {
+	t.Parallel()
+	ms := &findingMockStore{addFindingID: 1}
+	reg := NewRegistry()
+	RegisterFindingTools(reg, ms, 1, 1)
+	tool, _ := reg.Lookup("report_finding")
+	run := func(method string) Result {
+		t.Helper()
+		in, _ := json.Marshal(map[string]any{"vulnclass": "xss", "severity": "low", "summary": "x", "method": method, "path": "/search"})
+		r, err := tool.Run(context.Background(), in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	for _, m := range []string{"get", " PROPFIND ", "M-SEARCH", "X_CUSTOM.1", strings.Repeat("A", 32)} {
+		if r := run(m); r.IsError {
+			t.Errorf("method %q refused: %s", m, r.Content)
+		}
+	}
+	for _, m := range []string{`=HYPERLINK("http://evil.test","x")&"`, "@SUM(1)", "GET /x", "GET\tX", "G(ET)", "PÖST", strings.Repeat("A", 33)} {
+		r := run(m)
+		if !r.IsError || !strings.Contains(r.Content, "method must be an HTTP method") {
+			t.Errorf("method %q accepted: %s", m, r.Content)
+		}
+	}
+}
+
 func TestReportFindingRejectsNonIntentIntentID(t *testing.T) {
 	t.Parallel()
 	ms := &findingMockStore{addFindingID: 7, addFindingNodeID: 7}
@@ -451,6 +480,34 @@ func TestListFindingsHappyPath(t *testing.T) {
 	}
 	if !strings.Contains(r.Content, `"dismissed":true`) {
 		t.Errorf("expected dismissed flag, got: %s", r.Content)
+	}
+}
+
+func TestListFindingsShowsLocation(t *testing.T) {
+	t.Parallel()
+	ms := &findingMockStore{
+		findings: []Finding{
+			{ID: 1, VulnClass: "idor", Severity: "high", Summary: "IDOR on users", Location: FindingLocation{Method: "GET", Path: "/api/users/{id}", Parameter: "id"}},
+			{ID: 2, VulnClass: "info_disclosure", Severity: "low", Summary: "Banner"},
+		},
+	}
+	reg := NewRegistry()
+	RegisterFindingTools(reg, ms, 1, 1)
+	tool, _ := reg.Lookup("list_findings")
+	r, err := tool.Run(context.Background(), json.RawMessage(`{}`))
+	if err != nil || r.IsError {
+		t.Fatalf("list_findings: %v %s", err, r.Content)
+	}
+	var out []map[string]any
+	if err := json.Unmarshal([]byte(r.Content), &out); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{"method": "GET", "path": "/api/users/{id}", "parameter": "id"}
+	if got := out[0]["location"]; !reflect.DeepEqual(got, want) {
+		t.Errorf("location = %v, want %v", got, want)
+	}
+	if _, ok := out[1]["location"]; ok {
+		t.Errorf("finding without a location has one: %v", out[1])
 	}
 }
 

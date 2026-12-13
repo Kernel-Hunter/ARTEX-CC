@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 func sortExportFindings(fs []*ExportFinding) {
@@ -129,29 +130,49 @@ func FindingsCSV(fs []*ExportFinding) []byte {
 	for _, f := range items {
 		_ = w.Write([]string{
 			fmt.Sprintf("%d", f.ID),
-			csvCell(exportFindingTitle(f)),
-			csvCell(f.VulnClass),
-			csvCell(nz(f.Severity, "info")),
-			csvCell(nz(f.Status, "pending")),
-			csvCell(nz(f.ReportState, "none")),
-			csvCell(f.TaskDescription),
-			csvCell(f.CreatedAt.Format("2006-01-02 15:04:05")),
-			csvCell(strings.TrimSpace(f.Summary)),
+			CSVCell(exportFindingTitle(f)),
+			CSVCell(f.VulnClass),
+			CSVCell(nz(f.Severity, "info")),
+			CSVCell(nz(f.Status, "pending")),
+			CSVCell(nz(f.ReportState, "none")),
+			CSVCell(f.TaskDescription),
+			CSVCell(f.CreatedAt.Format("2006-01-02 15:04:05")),
+			CSVCell(strings.TrimSpace(f.Summary)),
 		})
 	}
 	w.Flush()
 	return buf.Bytes()
 }
 
-func csvCell(s string) string {
-	if s == "" {
-		return s
-	}
-	switch s[0] {
-	case '=', '+', '-', '@', '\t', '\r':
+// CSVCell keeps a spreadsheet from reading s as a formula by quoting a
+// leading character on OWASP's CSV injection list: =, +, -, @, tab, carriage
+// return, line feed or the full-width ＝, ＋, －, ＠.
+func CSVCell(s string) string {
+	r, _ := utf8.DecodeRuneInString(s)
+	switch r {
+	case '=', '+', '-', '@', '\t', '\r', '\n', '＝', '＋', '－', '＠':
 		return "'" + s
 	}
 	return s
+}
+
+// inlineCode is fencedBlock for a code span on one line.
+func inlineCode(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	longest, run := 0, 0
+	for _, r := range s {
+		if r == '`' {
+			run++
+			longest = max(longest, run)
+		} else {
+			run = 0
+		}
+	}
+	fence := strings.Repeat("`", longest+1)
+	if strings.HasPrefix(s, "`") || strings.HasSuffix(s, "`") {
+		s = " " + s + " "
+	}
+	return fence + s + fence
 }
 
 // fencedBlock wraps s in a code fence longer than any backtick run inside it,

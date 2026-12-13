@@ -16,6 +16,8 @@ var (
 	// A qualifier that only cites a CWE, an OWASP Top 10 code or a severity
 	// does not name a different weakness.
 	referenceQualifier = regexp.MustCompile(`^(cwe\d+|(owasp)?a\d{1,2}(\d{4})?|critical|high|medium|low|info|informational)$`)
+	// httpMethod is an RFC 9110 token, upper-cased as Normalized leaves it.
+	httpMethod = regexp.MustCompile("^[!#$%&'*+.^_`|~0-9A-Z-]{1,32}$")
 )
 
 // FindingLocation is the endpoint a finding names in report_finding's own
@@ -41,6 +43,27 @@ func (l FindingLocation) Normalized() FindingLocation {
 		Parameter: strings.ToLower(strings.TrimSpace(l.Parameter)),
 		Operation: strings.ToLower(strings.TrimSpace(l.Operation)),
 	}
+}
+
+// String renders the location on one line, as in
+// "GET /api/users/{id} (parameter id)", or "" when it is empty.
+func (l FindingLocation) String() string {
+	endpoint := strings.TrimSpace(l.Method + " " + l.Path)
+	var details []string
+	if l.Operation != "" {
+		details = append(details, "operation "+l.Operation)
+	}
+	if l.Parameter != "" {
+		details = append(details, "parameter "+l.Parameter)
+	}
+	detail := strings.Join(details, ", ")
+	switch {
+	case endpoint == "":
+		return detail
+	case detail == "":
+		return endpoint
+	}
+	return endpoint + " (" + detail + ")"
 }
 
 func normalizeFindingPath(p string) string {
