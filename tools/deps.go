@@ -90,6 +90,21 @@ type Store interface {
 	BoundSnapshotIDs(ctx context.Context) ([]string, error)
 	FindingTrafficCount(ctx context.Context, findingID int64) (int, error)
 
+	// Agent inputs and command captures, so a fact can be verified against
+	// what capture_command_output saved. StartCommandCapture records a
+	// command before it runs and FinishCommandCapture the evidence it saved;
+	// RecordAgentInput records other text the agent wrote (save_evidence
+	// files, traffic_replay overrides). windows is what inputWindows makes of
+	// the text. CommandCapture returns nil when taskID has no finished
+	// capture of evidenceID. EachCaptureInput calls fn with the windows of
+	// every command started and every input recorded up to until, in any
+	// engagement, deleted ones included.
+	StartCommandCapture(ctx context.Context, taskID int64, command, description string, windows []byte) (int64, error)
+	FinishCommandCapture(ctx context.Context, id int64, evidenceID, sha256 string, outputOffset int64) error
+	RecordAgentInput(ctx context.Context, taskID int64, windows []byte) error
+	CommandCapture(ctx context.Context, taskID int64, evidenceID string) (*CommandCapture, error)
+	EachCaptureInput(ctx context.Context, until time.Time, fn func(windows []byte)) error
+
 	// Engagement management
 	CompleteEngagement(ctx context.Context, taskID int64, summary string) error
 	UpdateEngagement(ctx context.Context, taskID int64, goal, description *string) error
@@ -581,6 +596,19 @@ type TrafficBinding struct {
 	Role       string `json:"role"`
 	Note       string `json:"note"`
 	Position   int    `json:"position"`
+}
+
+// CommandCapture is a finished capture_command_output run as the server
+// recorded it: the evidence file's SHA-256 and the byte offset where the
+// command's own output starts, after the header the server writes.
+type CommandCapture struct {
+	ID           int64     `json:"id"`
+	EvidenceID   string    `json:"evidence_id"`
+	Command      string    `json:"command"`
+	Description  string    `json:"description"`
+	SHA256       string    `json:"sha256"`
+	OutputOffset int64     `json:"output_offset"`
+	FinishedAt   time.Time `json:"finished_at"`
 }
 
 // ActivityEntry holds the parameters for logging an exploration activity event.

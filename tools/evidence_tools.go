@@ -58,6 +58,7 @@ func RegisterEvidenceTools(reg *Registry, evidenceStore *evidence.Store, store S
 	reg.Register(makeListEvidence(evidenceStore, taskID))
 	reg.Register(makeGetEvidence(evidenceStore))
 	reg.Register(makeCaptureCommandOutput(evidenceStore, store, taskID, exec, risk))
+	reg.Register(makeBindFactEvidence(evidenceStore, store, taskID))
 }
 
 func makeSaveEvidence(es *evidence.Store, store Store, taskID int64) Tool {
@@ -117,6 +118,16 @@ func makeSaveEvidence(es *evidence.Store, store Store, taskID int64) Tool {
 			data, err := base64.StdEncoding.DecodeString(a.ContentBase64)
 			if err != nil {
 				return errResult("invalid base64: " + err.Error()), nil
+			}
+
+			// A capture could read the file back, so its text and name count
+			// as written by the agent when bind_fact_evidence checks a fact.
+			windows, err := inputWindows(a.Filename, string(data))
+			if err != nil {
+				return errResult("evidence not saved: " + err.Error() + "; compress it or save it in parts"), nil
+			}
+			if err := store.RecordAgentInput(ctx, taskID, windows); err != nil {
+				return errResult("record evidence input: " + err.Error()), nil
 			}
 
 			ev, err := es.Save(ctx, taskID, findingID, a.Kind, a.Filename, bytes.NewReader(data))
@@ -336,12 +347,14 @@ func makeCaptureCommandOutput(es *evidence.Store, store Store, taskID int64, ec 
 		Description: "Run a command and save its combined stdout+stderr as evidence (kind=poc_output). " +
 			"The command must only target in-scope hosts. Returns evidence ID, exit code, and an output preview. " +
 			fmt.Sprintf("The command is killed after %s, or once its output passes %d MiB; ", commandTimeout, maxCaptureBytes/(1024*1024)) +
-			"the output so far is still saved, and the result marks it timed_out or truncated.",
+			"the output so far is still saved, and the result marks it timed_out or truncated. " +
+			"finding_id is optional: without it the output is evidence for a fact, which bind_fact_evidence can verify " +
+			"so the fact proves a goal over a protocol the recording proxy does not see (SSH, SMB, LDAP).",
 		Schema: obj(map[string]any{
-			"finding_id":  intp("finding to attach this evidence to"),
+			"finding_id":  intp("finding to attach this evidence to (optional)"),
 			"command":     str("shell command to execute"),
 			"description": str("what this command demonstrates"),
-		}, "finding_id", "command"),
+		}, "command"),
 		Run: func(ctx context.Context, in json.RawMessage) (Result, error) {
 			var a struct {
 				FindingID   json.RawMessage `json:"finding_id"`
@@ -353,19 +366,24 @@ func makeCaptureCommandOutput(es *evidence.Store, store Store, taskID int64, ec 
 			}
 
 			findingID := pid(a.FindingID)
-			if findingID <= 0 {
-				return errResult("finding_id is required"), nil
+			if findingID <= 0 && len(a.FindingID) > 0 && string(a.FindingID) != "null" {
+				return errResult("finding_id must be a positive finding id, or omitted"), nil
 			}
 			if strings.TrimSpace(a.Command) == "" {
 				return errResult("command is required"), nil
 			}
-
-			exists, err := store.FindingExists(ctx, findingID)
-			if err != nil {
-				return errResult("check finding: " + err.Error()), nil
+			if strings.ContainsRune(a.Command, 0) || strings.ContainsRune(a.Description, 0) {
+				return errResult("command and description must not contain a NUL character"), nil
 			}
-			if !exists {
-				return errResult(fmt.Sprintf("finding %d not found", findingID)), nil
+
+			if findingID > 0 {
+				exists, err := store.FindingExists(ctx, findingID)
+				if err != nil {
+					return errResult("check finding: " + err.Error()), nil
+				}
+				if !exists {
+					return errResult(fmt.Sprintf("finding %d not found", findingID)), nil
+				}
 			}
 
 			targets := extractTargets(a.Command)
@@ -386,6 +404,18 @@ func makeCaptureCommandOutput(es *evidence.Store, store Store, taskID int64, ec 
 				if reason != "" {
 					return errResult(reason), nil
 				}
+			}
+
+			// Recorded before it runs, so even a command whose output is never
+			// saved counts as text the agent wrote when bind_fact_evidence
+			// checks a fact against another capture.
+			windows, err := inputWindows(a.Command, a.Description)
+			if err != nil {
+				return errResult("command not run: " + err.Error()), nil
+			}
+			captureID, err := store.StartCommandCapture(ctx, taskID, a.Command, a.Description, windows)
+			if err != nil {
+				return errResult("record the command: " + err.Error()), nil
 			}
 
 			stopCtx, done, ok := runningExecs.start()
@@ -448,13 +478,15 @@ func makeCaptureCommandOutput(es *evidence.Store, store Store, taskID int64, ec 
 			if out.truncated {
 				header += fmt.Sprintf("# truncated: killed once its output passed %d bytes\n", maxCaptureBytes)
 			}
+			header += "\n"
 			output := out.buf
-			content := io.MultiReader(strings.NewReader(header+"\n"), bytes.NewReader(output))
+			content := io.MultiReader(strings.NewReader(header), bytes.NewReader(output))
 
 			ev, err := es.Save(ctx, taskID, findingID, "poc_output", filename, content)
 			if err != nil {
 				return errResult("save evidence: " + err.Error()), nil
 			}
+			captureErr := store.FinishCommandCapture(ctx, captureID, ev.ID, ev.SHA256, int64(len(header)))
 
 			preview := output[:min(len(output), 500)]
 
@@ -468,6 +500,9 @@ func makeCaptureCommandOutput(es *evidence.Store, store Store, taskID int64, ec 
 			}
 			if out.truncated {
 				res["truncated"] = true
+			}
+			if captureErr != nil {
+				res["note"] = "the capture could not be recorded, so bind_fact_evidence cannot verify a fact against it: " + captureErr.Error()
 			}
 			if risk != nil {
 				score, level, reasons := risk(a.Command)

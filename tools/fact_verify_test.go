@@ -52,6 +52,7 @@ func TestProveGoalRequiresVerifiedFact(t *testing.T) {
 		{"observed, unverified tool output", map[string]any{"confidence": "observed", "source": "tool_output", "evidence": "uid=0(root)"}, nil, false},
 		{"observed, unverified target response", map[string]any{"confidence": "observed", "source": "target_response"}, nil, false},
 		{"verified against traffic", map[string]any{"confidence": "observed", "source": "target_response", FactVerifiedTraffic: "ex-1"}, nil, true},
+		{"verified against command output", map[string]any{"confidence": "observed", "source": "tool_output", FactVerifiedEvidence: "ev1"}, nil, true},
 		{"operator input in a web UI hint", map[string]any{"confidence": "observed", "source": "operator_input", "summary": "Admin  password is Winter2026"},
 			[]Hint{hint(OriginWebUI, "FYI: the admin password is winter2026, use it")}, true},
 		{"operator input only in an agent hint", map[string]any{"confidence": "observed", "source": "operator_input", "summary": "admin password is winter2026"},
