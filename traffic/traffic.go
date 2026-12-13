@@ -49,7 +49,9 @@ var (
 )
 
 // TemplatePath replaces the path segments that look like ids, UUIDs, hex
-// digests or tokens with placeholders, giving the route's url_template.
+// digests or tokens with placeholders, giving the route's url_template. A
+// long segment is a token only when it holds a digit, so a word-only slug
+// such as request-password-reset-link stays a route of its own.
 func TemplatePath(path string) string {
 	if path == "" {
 		return "/"
@@ -65,7 +67,20 @@ func TemplatePath(path string) string {
 			segs[i] = "{uuid}"
 		case reHex.MatchString(s):
 			segs[i] = "{hex}"
-		case reLong.MatchString(s):
+		case reLong.MatchString(s) && strings.ContainsAny(s, "0123456789"):
+			segs[i] = "{token}"
+		}
+	}
+	return strings.Join(segs, "/")
+}
+
+// redactedPath is TemplatePath for logs and audit records, which hide every
+// long segment, digit or not: about one random 24-character base64url token
+// in 60 has no digit.
+func redactedPath(path string) string {
+	segs := strings.Split(TemplatePath(path), "/")
+	for i, s := range segs {
+		if reLong.MatchString(s) {
 			segs[i] = "{token}"
 		}
 	}
@@ -516,6 +531,9 @@ func (t *Traffic) initIndex() error {
 	if err := ensureAttributionColumns(ctx, conn, "raw_tcp_streams"); err != nil {
 		return err
 	}
+	if err := retemplateTokenRows(ctx, conn); err != nil {
+		return err
+	}
 	if _, err := conn.ExecContext(ctx, ftsSchema); err != nil {
 		slog.Warn("full-text index unavailable; body search will be disabled", "err", err)
 		return nil
@@ -585,6 +603,109 @@ func ensureExchangeRewritesHookColumns(ctx context.Context, conn *sql.Conn) erro
 		}
 	}
 	return nil
+}
+
+// indexDataVersion is the index's PRAGMA user_version once retemplateTokenRows
+// has run.
+const indexDataVersion = 1
+
+// retemplateTokenRows recomputes, once per index, the url_template of
+// exchanges recorded while every long segment folded to {token}, so a route
+// such as /auth/request-password-reset-link is not split between its old and
+// new template. The version is read before taking the write lock, so opening
+// a migrated index never waits on another writer, and again under BEGIN
+// IMMEDIATE, which takes the lock before reading so another process opening
+// the same index waits instead of failing to upgrade.
+func retemplateTokenRows(ctx context.Context, conn *sql.Conn) error {
+	var version int
+	if err := conn.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
+		return err
+	}
+	if version >= indexDataVersion {
+		return nil
+	}
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return err
+	}
+	// Rolls back on a panic too: a transaction left open would hold the
+	// index's write lock while initIndex's conn.Close waits on it.
+	committed := false
+	defer func() {
+		if !committed {
+			conn.ExecContext(ctx, `ROLLBACK`) //nolint:errcheck
+		}
+	}()
+	if err := conn.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
+		return err
+	}
+	if version < indexDataVersion {
+		slog.Info("checking recorded exchanges for url_template values to recompute")
+		if err := retemplateRows(ctx, conn); err != nil {
+			return err
+		}
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
+func retemplateRows(ctx context.Context, conn *sql.Conn) error {
+	rows, err := conn.QueryContext(ctx, `SELECT id, url_template, COALESCE(url, '') FROM exchanges WHERE url_template LIKE '%{token}%'`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	type change struct{ id, tmpl string }
+	var changes []change
+	for rows.Next() {
+		var id, tmpl, rawURL string
+		if err := rows.Scan(&id, &tmpl, &rawURL); err != nil {
+			return err
+		}
+		if next := retemplate(tmpl, rawURL); next != tmpl {
+			changes = append(changes, change{id, next})
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(changes) > 0 {
+		slog.Info("recomputing the url_template of exchanges recorded before word-only path segments stopped folding to {token}", "exchanges", len(changes))
+	}
+	for _, c := range changes {
+		if _, err := conn.ExecContext(ctx, `UPDATE exchanges SET url_template = ? WHERE id = ?`, c.tmpl, c.id); err != nil {
+			return err
+		}
+	}
+	_, err = conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, indexDataVersion))
+	return err
+}
+
+// retemplate is the url_template TemplatePath now gives rawURL, for a
+// template recorded when a long segment without a digit still folded to
+// {token}. It keeps old unless the two differ only where old has {token}.
+func retemplate(old, rawURL string) string {
+	if !strings.Contains(old, "{token}") {
+		return old
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return old
+	}
+	next := TemplatePath(u.EscapedPath())
+	was, now := strings.Split(old, "/"), strings.Split(next, "/")
+	if len(was) != len(now) {
+		return old
+	}
+	for i := range was {
+		if was[i] != now[i] && was[i] != "{token}" {
+			return old
+		}
+	}
+	return next
 }
 
 // hostOnly strips an optional :port, so passthrough keys match whether the host
@@ -1126,7 +1247,7 @@ func redactedURL(u *url.URL) string {
 	if u == nil {
 		return ""
 	}
-	s := u.Scheme + "://" + u.Host + TemplatePath(u.EscapedPath())
+	s := u.Scheme + "://" + u.Host + redactedPath(u.EscapedPath())
 	if u.RawQuery == "" {
 		return s
 	}
