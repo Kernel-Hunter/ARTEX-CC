@@ -347,6 +347,125 @@ func makeBindFactEvidence(es *evidence.Store, store Store, taskID, explorationID
 	}
 }
 
+// headerLine puts a header field on one line, so a value that holds newlines
+// cannot add lines the header's reader would take for its own.
+func headerLine(s string) string {
+	s = strings.ReplaceAll(s, "\r", "\\r")
+	return strings.ReplaceAll(s, "\n", "\\n")
+}
+
+// CaptureHeaderLimit bounds how much of an evidence file is read for the
+// header capture_command_output writes ahead of the output. The header begins
+// with the command as it was given, so the exit code line comes after all of
+// it, however long the command is.
+const CaptureHeaderLimit = 1 << 16
+
+// captureHeader reads the header capture_command_output wrote ahead of a
+// capture's output: the command, its exit code and its description.
+func captureHeader(ctx context.Context, es *evidence.Store, c *CommandCapture) (string, error) {
+	rc, err := es.Read(ctx, c.EvidenceID)
+	if err != nil {
+		return "", err
+	}
+	defer rc.Close()
+	limit := c.OutputOffset
+	if limit <= 0 || limit > CaptureHeaderLimit {
+		limit = CaptureHeaderLimit
+	}
+	data, err := io.ReadAll(io.LimitReader(rc, limit))
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+// captureHeaderBody returns what follows the "$ <command>" line of a header
+// capture_command_output wrote for command, and false for a file the tool did
+// not write or one recorded for a different command. The header begins with
+// the command unescaped, so the line that records the exit code is the one
+// straight after all of it, never one the command itself printed.
+func captureHeaderBody(header, command string) (string, bool) {
+	return strings.CutPrefix(header, "$ "+command+"\n")
+}
+
+// CaptureExitCode reads the exit code out of the header capture_command_output
+// wrote into an evidence file, given the command the capture ran. Only the
+// line straight after the command is read, and only when that line is
+// complete: a command whose text holds a "# exit_code: 0" line and then exits
+// 7 cannot pass its own line off as the record, and a header cut short at
+// CaptureHeaderLimit reports no code rather than the digits it cut. It reports
+// false for a file the tool did not write, so a capture whose exit code cannot
+// be read shows none rather than 0.
+func CaptureExitCode(header, command string) (int, bool) {
+	body, ok := captureHeaderBody(header, command)
+	if !ok {
+		return 0, false
+	}
+	line, _, found := strings.Cut(body, "\n")
+	if !found {
+		return 0, false
+	}
+	value, ok := strings.CutPrefix(line, "# exit_code: ")
+	if !ok {
+		return 0, false
+	}
+	code, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil {
+		return 0, false
+	}
+	return code, true
+}
+
+// captureEnding says how a capture's command ended, for the bind result: the
+// code it exited with, or, for a command that was killed, that it timed out or
+// that its output was cut off, which the header records in place of a code. It
+// returns "" for a file the tool did not write.
+func captureEnding(header, command string) string {
+	code, ok := CaptureExitCode(header, command)
+	if !ok {
+		return ""
+	}
+	if code >= 0 {
+		return fmt.Sprintf("the captured command exited %d", code)
+	}
+	if why, ok := captureHeaderNote(header, command, "# timed_out: "); ok {
+		return "the captured command timed out and was " + why
+	}
+	if why, ok := captureHeaderNote(header, command, "# truncated: "); ok {
+		return "the captured command was " + why
+	}
+	return "the captured command was killed"
+}
+
+// captureHeaderNote returns the text of the header line that starts with
+// prefix, reading back from the end of the header: the tool writes its notes
+// last, after the description, so a command whose own text holds such a line
+// cannot supply one. The scan stops at the description line, and at the blank
+// line that ends the header, so nothing the command printed reaches it.
+func captureHeaderNote(header, command, prefix string) (string, bool) {
+	body, ok := captureHeaderBody(header, command)
+	if !ok {
+		return "", false
+	}
+	lines := strings.Split(body, "\n")
+	end := len(lines)
+	for i, line := range lines {
+		if line == "" {
+			end = i
+			break
+		}
+	}
+	for i := end - 1; i >= 0; i-- {
+		if strings.HasPrefix(lines[i], "# description: ") {
+			return "", false
+		}
+		if note, ok := strings.CutPrefix(lines[i], prefix); ok {
+			return note, true
+		}
+	}
+	return "", false
+}
+
 // capturedOutput reads a capture's command output from its evidence file,
 // refusing a file whose content no longer has the hash recorded at capture.
 func capturedOutput(ctx context.Context, es *evidence.Store, c *CommandCapture) (string, error) {

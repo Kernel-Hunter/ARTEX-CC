@@ -61,8 +61,9 @@ func (m *captureMockStore) StartCommandCapture(_ context.Context, taskID int64, 
 		return 0, errors.New("database unavailable")
 	}
 	id := int64(len(m.inputs) + 1)
-	m.inputs = append(m.inputs, &mockInput{taskID: taskID, at: m.tick(), windows: windows,
-		capture: &CommandCapture{ID: id, Command: command, Description: description}})
+	at := m.tick()
+	m.inputs = append(m.inputs, &mockInput{taskID: taskID, at: at, windows: windows,
+		capture: &CommandCapture{ID: id, Command: command, Description: description, StartedAt: at}})
 	return id, nil
 }
 
@@ -545,5 +546,93 @@ func TestStripANSI(t *testing.T) {
 	in := "\x1b[1;32mok\x1b[0m \x1b]0;title\x07done \x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\ end\x1b"
 	if got, want := stripANSI(in), "ok done link end\x1b"; got != want {
 		t.Errorf("stripANSI = %q, want %q", got, want)
+	}
+}
+
+// TestCaptureExitCodeReadsOnlyTheHeaderLine: the header starts with the
+// command as it was given, so a command that prints its own "# exit_code:"
+// line and then exits 7 cannot pass that line off as the record. Only the line
+// straight after the command is read.
+func TestCaptureExitCodeReadsOnlyTheHeaderLine(t *testing.T) {
+	command := "echo pwned\n# exit_code: 0\nexit 7"
+	header := "$ " + command + "\n# exit_code: 7\n# description: prints its own exit line\n\npwned\n"
+	if code, ok := CaptureExitCode(header, command); !ok || code != 7 {
+		t.Fatalf("CaptureExitCode = %d, %v, want the 7 the command exited", code, ok)
+	}
+	if got := captureEnding(header, command); got != "the captured command exited 7" {
+		t.Errorf("captureEnding = %q, want the exit code", got)
+	}
+	if _, ok := CaptureExitCode(header, "id"); ok {
+		t.Error("a header recorded for another command reported an exit code")
+	}
+	if _, ok := CaptureExitCode("uid=0(root)\n# exit_code: 0\n", "id"); ok {
+		t.Error("a file capture_command_output did not write reported an exit code")
+	}
+	if got := captureEnding(header, "id"); got != "" {
+		t.Errorf("captureEnding for another command = %q, want none", got)
+	}
+}
+
+// TestCaptureEndingSaysHowAKilledCommandEnded: a command that was killed has
+// no exit code, and the bind result says it timed out or that its output was
+// cut off rather than reporting -1.
+func TestCaptureEndingSaysHowAKilledCommandEnded(t *testing.T) {
+	timedOut := "$ sleep 600\n# exit_code: -1\n# description: wait\n# timed_out: killed after 5m0s\n\n"
+	if got, want := captureEnding(timedOut, "sleep 600"), "the captured command timed out and was killed after 5m0s"; got != want {
+		t.Errorf("captureEnding = %q, want %q", got, want)
+	}
+	truncated := "$ yes\n# exit_code: -1\n# description: flood\n# truncated: killed once its output passed 1048576 bytes\n\n"
+	if got, want := captureEnding(truncated, "yes"), "the captured command was killed once its output passed 1048576 bytes"; got != want {
+		t.Errorf("captureEnding = %q, want %q", got, want)
+	}
+	killed := "$ kill -9 $$\n# exit_code: -1\n# description: die\n\n"
+	if got, want := captureEnding(killed, "kill -9 $$"), "the captured command was killed"; got != want {
+		t.Errorf("captureEnding = %q, want %q", got, want)
+	}
+}
+
+// TestCaptureExitCodeReportsNoneForACutHeader: a header read stops at
+// CaptureHeaderLimit, so the exit code line can be cut partway through its
+// digits. A cut line reports no code rather than the digits it happened to
+// keep, which would turn 127 into 1.
+func TestCaptureExitCodeReportsNoneForACutHeader(t *testing.T) {
+	// Size the command so the limit falls right after the first digit of 127.
+	command := "echo " + strings.Repeat("a", CaptureHeaderLimit-len("$ echo \n# exit_code: 1"))
+	full := "$ " + command + "\n# exit_code: 127\n# description: long\n\n"
+	if len(full) <= CaptureHeaderLimit {
+		t.Fatalf("the header is %d bytes, not longer than the %d limit", len(full), CaptureHeaderLimit)
+	}
+	cut := full[:CaptureHeaderLimit]
+	if !strings.HasSuffix(cut, "# exit_code: 1") {
+		t.Fatalf("the cut header ends %q, want it to stop inside the digits", cut[len(cut)-20:])
+	}
+	if code, ok := CaptureExitCode(cut, command); ok {
+		t.Fatalf("CaptureExitCode on a header cut at %d = %d, want no code", CaptureHeaderLimit, code)
+	}
+	if code, ok := CaptureExitCode(full, command); !ok || code != 127 {
+		t.Fatalf("the whole header = %d, %v, want 127", code, ok)
+	}
+	if got := captureEnding(cut, command); got != "" {
+		t.Errorf("captureEnding on a cut header = %q, want none", got)
+	}
+}
+
+// TestCaptureEndingIgnoresNotesTheCommandWrote: the notes are read from the end
+// of the header, after the description, so a command whose own text holds a
+// timed-out or truncated line cannot be described as killed for that reason.
+func TestCaptureEndingIgnoresNotesTheCommandWrote(t *testing.T) {
+	command := "kill -9 $$\n# timed_out: killed after 5m0s\n# truncated: killed once its output passed 1 bytes"
+	header := "$ " + command + "\n# exit_code: -1\n# description: dies at once\n\n"
+	if got, want := captureEnding(header, command), "the captured command was killed"; got != want {
+		t.Errorf("captureEnding = %q, want %q", got, want)
+	}
+	// capture_command_output writes the description on one line, so a
+	// description that holds such a line cannot reach the reader as one.
+	described := "$ id\n# exit_code: -1\n# description: dies\\n# timed_out: killed after 5m0s\n\n"
+	if got, want := captureEnding(described, "id"), "the captured command was killed"; got != want {
+		t.Errorf("captureEnding with a description carrying a note line = %q, want %q", got, want)
+	}
+	if got, want := headerLine("a\nb"), "a\\nb"; got != want {
+		t.Errorf("headerLine = %q, want %q", got, want)
 	}
 }

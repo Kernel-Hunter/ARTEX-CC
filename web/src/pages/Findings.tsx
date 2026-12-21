@@ -753,6 +753,51 @@ function DetailPanel({
           </div>
         )}
 
+        {detail.evidence_bindings && detail.evidence_bindings.length > 0 && (
+          <div>
+            <h3 className="mb-2 text-xs font-medium uppercase tracking-wider text-muted-foreground">
+              Captured evidence ({detail.evidence_bindings.length})
+            </h3>
+            <div className="flex flex-col gap-2">
+              {detail.evidence_bindings.map(eb => (
+                <div
+                  key={eb.id}
+                  className="flex items-center gap-2 rounded-md border border-border bg-muted px-3 py-2 text-sm"
+                >
+                  <div className="min-w-0 flex-1">
+                    <span className="font-mono text-foreground">{eb.evidence_id}</span>
+                    {eb.role && (
+                      <Badge variant="default" className="ml-2">
+                        {eb.role}
+                      </Badge>
+                    )}
+                    <div className="mt-0.5 flex items-center gap-2 text-xs text-muted-foreground">
+                      <span className="min-w-0 truncate font-mono">
+                        {eb.capture_command
+                          ? `$ ${eb.capture_command}`
+                          : 'Output of a command captured in this engagement'}
+                      </span>
+                      {eb.capture_exit_code !== undefined && (
+                        <span
+                          className={
+                            eb.capture_exit_code === 0
+                              ? 'shrink-0 font-mono'
+                              : 'shrink-0 font-mono text-destructive'
+                          }
+                        >
+                          {eb.capture_exit_code < 0
+                            ? 'killed'
+                            : `exit ${eb.capture_exit_code}`}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
         <div className="mt-2 border-t border-border pt-3 text-center text-xs text-muted-foreground">
           <kbd className="font-sans">↑↓</kbd> navigate · <kbd className="font-sans">Esc</kbd> close
         </div>

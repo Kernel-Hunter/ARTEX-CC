@@ -286,10 +286,37 @@ func (m *mockStore) ListFindingTraffic(_ context.Context, _ int64) ([]TrafficBin
 	return nil, nil
 }
 
-func (m *mockStore) ListFindingTrafficByFinding(_ context.Context, _ []int64) (map[int64][]TrafficBinding, error) {
+func (m *mockStore) TaskFinding(_ context.Context, _, _ int64) (*TaskFinding, error) {
 	return nil, nil
 }
 
+func (m *mockStore) BindFindingEvidence(_ context.Context, _, _ int64, _, _ string, _ int) error {
+	return nil
+}
+
+func (m *mockStore) ListFindingEvidence(_ context.Context, _ int64) ([]EvidenceBinding, error) {
+	return nil, nil
+}
+
+func (m *mockStore) ListFindingEvidenceByFinding(_ context.Context, _ []int64) (map[int64][]EvidenceBinding, error) {
+	return nil, nil
+}
+
+func (m *mockStore) FindingEvidenceCount(_ context.Context, _ int64) (int, error) {
+	return 0, nil
+}
+
+func (m *mockStore) EvidenceBindingFinding(_ context.Context, _ int64, _ string) (int64, error) {
+	return 0, nil
+}
+
+func (m *mockStore) LiveFinding(_ context.Context, _, findingID int64) (int64, error) {
+	return findingID, nil
+}
+
+func (m *mockStore) ListFindingTrafficByFinding(_ context.Context, _ []int64) (map[int64][]TrafficBinding, error) {
+	return nil, nil
+}
 func (m *mockStore) BoundSnapshotIDs(_ context.Context) ([]string, error) {
 	return nil, nil
 }
@@ -307,6 +334,10 @@ func (m *mockStore) RecordAgentInput(_ context.Context, _ int64, _ []byte) error
 }
 
 func (m *mockStore) CommandCapture(_ context.Context, _ int64, _ string) (*CommandCapture, error) {
+	return nil, nil
+}
+
+func (m *mockStore) EvidenceCaptureCommands(_ context.Context, _ []string) (map[string]string, error) {
 	return nil, nil
 }
 

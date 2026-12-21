@@ -46,9 +46,9 @@ func (s *Store) RecordAgentInput(ctx context.Context, taskID int64, windows []by
 func (s *Store) CommandCapture(ctx context.Context, taskID int64, evidenceID string) (*tools.CommandCapture, error) {
 	c := tools.CommandCapture{EvidenceID: evidenceID}
 	err := s.QueryRowContext(ctx, `
-		SELECT id, command, description, sha256, output_offset, finished_at FROM command_captures
+		SELECT id, command, description, sha256, output_offset, started_at, finished_at FROM command_captures
 		WHERE task_id = $1 AND evidence_id = $2 AND finished_at IS NOT NULL`, taskID, evidenceID).
-		Scan(&c.ID, &c.Command, &c.Description, &c.SHA256, &c.OutputOffset, &c.FinishedAt)
+		Scan(&c.ID, &c.Command, &c.Description, &c.SHA256, &c.OutputOffset, &c.StartedAt, &c.FinishedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -56,6 +56,31 @@ func (s *Store) CommandCapture(ctx context.Context, taskID int64, evidenceID str
 		return nil, err
 	}
 	return &c, nil
+}
+
+// EvidenceCaptureCommands returns the command each of evidenceIDs was captured
+// from, for the ids that came from a finished capture_command_output run. An
+// evidence file saved any other way is absent from the map.
+func (s *Store) EvidenceCaptureCommands(ctx context.Context, evidenceIDs []string) (map[string]string, error) {
+	out := make(map[string]string, len(evidenceIDs))
+	if len(evidenceIDs) == 0 {
+		return out, nil
+	}
+	rows, err := s.QueryContext(ctx, `
+		SELECT evidence_id, command FROM command_captures
+		WHERE evidence_id = ANY($1)`, evidenceIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, command string
+		if err := rows.Scan(&id, &command); err != nil {
+			return nil, err
+		}
+		out[id] = command
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) EachCaptureInput(ctx context.Context, until time.Time, fn func(windows []byte)) error {

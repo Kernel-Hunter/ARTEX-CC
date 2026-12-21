@@ -153,9 +153,20 @@ export interface TrafficBinding {
   position: number
 }
 
+export interface EvidenceBinding {
+  id: number
+  finding_id: number
+  evidence_id: string
+  role: string
+  position: number
+  capture_command?: string
+  capture_exit_code?: number
+}
+
 export interface FindingDetail extends Finding {
   created_at?: string
   traffic_bindings: TrafficBinding[]
+  evidence_bindings?: EvidenceBinding[]
 }
 
 export interface Asset {

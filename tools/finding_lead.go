@@ -41,18 +41,19 @@ func leadFindingBacked(ctx context.Context, store Store, findingID int64) (bool,
 	return b.backed, b.why, nil
 }
 
-// leadBacking is whether a lead finding has recorded evidence behind it and,
-// when it has not, what is missing.
+// leadBacking is whether a lead finding has recorded evidence behind it, which
+// route that evidence came by, and, when nothing backs it, what is missing.
 type leadBacking struct {
 	backed bool
+	by     string
 	why    string
 }
 
 // leadFindingsBacking reports, for each lead finding, whether it has at least
-// one traffic binding whose role is proof or verification. A baseline or
-// supporting binding does not count, since neither claims the exchange shows
-// the issue. prove_goal and generate_report both read it, so the two agree on
-// what backs a lead.
+// one traffic binding or captured-output binding whose role is proof or
+// verification. A baseline or supporting binding does not count, since neither
+// claims the exchange shows the issue. prove_goal and generate_report both read
+// it, so the two agree on what backs a lead.
 func leadFindingsBacking(ctx context.Context, store Store, findingIDs []int64) (map[int64]leadBacking, error) {
 	out := make(map[int64]leadBacking, len(findingIDs))
 	if len(findingIDs) == 0 {
@@ -62,21 +63,41 @@ func leadFindingsBacking(ctx context.Context, store Store, findingIDs []int64) (
 	if err != nil {
 		return nil, err
 	}
+	captures, err := store.ListFindingEvidenceByFinding(ctx, findingIDs)
+	if err != nil {
+		return nil, err
+	}
 	for _, id := range findingIDs {
-		out[id] = trafficBacking(traffic[id])
+		out[id] = evidenceBacking(captures[id], traffic[id])
 	}
 	return out, nil
 }
 
-func trafficBacking(bindings []TrafficBinding) leadBacking {
+// evidenceBacking reads both routes a lead can be backed by: captured command
+// output bound to it, and traffic bound to it.
+func evidenceBacking(captures []EvidenceBinding, bindings []TrafficBinding) leadBacking {
+	byTraffic, byCapture := false, false
+	for _, b := range captures {
+		if findingEvidenceRoles[strings.ToLower(strings.TrimSpace(b.Role))] {
+			byCapture = true
+		}
+	}
 	for _, b := range bindings {
 		switch strings.ToLower(strings.TrimSpace(b.Role)) {
 		case "proof", "verification":
-			return leadBacking{backed: true}
+			byTraffic = true
 		}
 	}
-	if len(bindings) == 0 {
-		return leadBacking{why: "no traffic is bound to it; reproduce the match through the recording proxy and bind that exchange with bind_finding_traffic using role proof or verification, or dismiss_finding it as a false positive"}
+	switch {
+	case byTraffic && byCapture:
+		return leadBacking{backed: true, by: "recorded traffic and a bound capture as proof or verification"}
+	case byTraffic:
+		return leadBacking{backed: true, by: "recorded traffic bound as proof or verification"}
+	case byCapture:
+		return leadBacking{backed: true, by: "a bound capture as proof or verification"}
 	}
-	return leadBacking{why: "the traffic bound to it is only baseline or supporting; bind the exchange that demonstrates the issue with bind_finding_traffic using role proof or verification, or dismiss_finding it as a false positive"}
+	if len(bindings) == 0 && len(captures) == 0 {
+		return leadBacking{why: "nothing is bound to it; reproduce the match through the recording proxy and bind that exchange with bind_finding_traffic using role proof or verification, or run the reproduction with capture_command_output and bind its output with bind_finding_evidence, or dismiss_finding it as a false positive"}
+	}
+	return leadBacking{why: "the traffic bound to it is only baseline or supporting; bind the exchange that demonstrates the issue with bind_finding_traffic using role proof or verification, or run the reproduction with capture_command_output and bind its output with bind_finding_evidence, or dismiss_finding it as a false positive"}
 }

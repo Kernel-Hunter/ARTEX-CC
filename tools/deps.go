@@ -94,6 +94,24 @@ type Store interface {
 	BoundSnapshotIDs(ctx context.Context) ([]string, error)
 	FindingTrafficCount(ctx context.Context, findingID int64) (int, error)
 
+	// Finding-evidence bindings: the output of a capture_command_output run
+	// bound to a finding, so a session without the recording proxy can back
+	// one. TaskFinding returns nil when taskID has no finding findingID, and
+	// EvidenceBindingFinding returns the finding evidenceID is already bound
+	// to in taskID, or 0.
+	TaskFinding(ctx context.Context, taskID, findingID int64) (*TaskFinding, error)
+	// LiveFinding returns the finding that holds findingID's evidence now,
+	// following merged_into through a chain of merges, or 0 when taskID has
+	// no finding findingID.
+	LiveFinding(ctx context.Context, taskID, findingID int64) (int64, error)
+	BindFindingEvidence(ctx context.Context, taskID, findingID int64, evidenceID, role string, position int) error
+	ListFindingEvidence(ctx context.Context, findingID int64) ([]EvidenceBinding, error)
+	// ListFindingEvidenceByFinding returns the bindings of each of findingIDs
+	// in one query, keyed by finding id; a finding with none has no key.
+	ListFindingEvidenceByFinding(ctx context.Context, findingIDs []int64) (map[int64][]EvidenceBinding, error)
+	FindingEvidenceCount(ctx context.Context, findingID int64) (int, error)
+	EvidenceBindingFinding(ctx context.Context, taskID int64, evidenceID string) (int64, error)
+
 	// Agent inputs and command captures, so a fact can be verified against
 	// what capture_command_output saved. StartCommandCapture records a
 	// command before it runs and FinishCommandCapture the evidence it saved;
@@ -107,6 +125,9 @@ type Store interface {
 	FinishCommandCapture(ctx context.Context, id int64, evidenceID, sha256 string, outputOffset int64) error
 	RecordAgentInput(ctx context.Context, taskID int64, windows []byte) error
 	CommandCapture(ctx context.Context, taskID int64, evidenceID string) (*CommandCapture, error)
+	// EvidenceCaptureCommands returns the command each of evidenceIDs was
+	// captured from, for the ids a capture_command_output run saved.
+	EvidenceCaptureCommands(ctx context.Context, evidenceIDs []string) (map[string]string, error)
 	EachCaptureInput(ctx context.Context, until time.Time, fn func(windows []byte)) error
 
 	// Engagement management
@@ -278,7 +299,7 @@ type FindingInput struct {
 	// Status is the finding's lifecycle status. Empty means pending, which is
 	// what a finding someone reported is. A scanner import passes
 	// FindingStatusLead, which prove_goal will not take as proof until
-	// recorded traffic backs it.
+	// recorded traffic or bound captured output backs it.
 	Status string `json:"status,omitempty"`
 }
 
@@ -621,7 +642,63 @@ type CommandCapture struct {
 	Description  string    `json:"description"`
 	SHA256       string    `json:"sha256"`
 	OutputOffset int64     `json:"output_offset"`
+	StartedAt    time.Time `json:"started_at"`
 	FinishedAt   time.Time `json:"finished_at"`
+}
+
+// TaskFinding is a finding of the active engagement: the task-scoped id the
+// finding tools take, and the graph node that carries its payload and state.
+type TaskFinding struct {
+	ID         int64     `json:"id"`
+	NodeID     int64     `json:"node_id"`
+	Status     string    `json:"status"`
+	Worker     string    `json:"worker"`
+	CreatedAt  time.Time `json:"created_at"`
+	Dismissed  bool      `json:"dismissed"`
+	MergedInto int64     `json:"merged_into,omitempty"`
+}
+
+// EvidenceAlreadyBoundError is what BindFindingEvidence returns when another
+// finding already holds the capture: evidence ids are unique, so the database
+// decides which bind wins rather than the check before it.
+type EvidenceAlreadyBoundError struct {
+	FindingID int64
+}
+
+func (e EvidenceAlreadyBoundError) Error() string {
+	return fmt.Sprintf("evidence is already bound to finding %d", e.FindingID)
+}
+
+// FindingDismissedError is what a write to a finding returns when the finding
+// was dismissed: the row is still there, but nothing recorded against it backs
+// anything.
+type FindingDismissedError struct {
+	FindingID int64
+}
+
+func (e FindingDismissedError) Error() string {
+	return fmt.Sprintf("finding %d is dismissed", e.FindingID)
+}
+
+// FindingMergedError is what a write to a finding returns when the finding was
+// merged into another, and names the finding that holds its evidence now.
+type FindingMergedError struct {
+	FindingID  int64
+	MergedInto int64
+}
+
+func (e FindingMergedError) Error() string {
+	return fmt.Sprintf("finding %d was merged into finding %d", e.FindingID, e.MergedInto)
+}
+
+// EvidenceBinding is a capture_command_output run's output bound to a finding
+// as its proof or verification.
+type EvidenceBinding struct {
+	ID         int64  `json:"id"`
+	FindingID  int64  `json:"finding_id"`
+	EvidenceID string `json:"evidence_id"`
+	Role       string `json:"role"`
+	Position   int    `json:"position"`
 }
 
 // ActivityEntry holds the parameters for logging an exploration activity event.

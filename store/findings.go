@@ -345,6 +345,185 @@ func (s *Store) FindingTrafficCount(ctx context.Context, findingID int64) (int, 
 	return count, err
 }
 
+// TaskFinding returns the finding taskID holds under the task-scoped id
+// findingID, or nil when there is none. The id is the one the finding tools
+// take; the node it returns is where the graph keeps the finding's payload.
+func (s *Store) TaskFinding(ctx context.Context, taskID, findingID int64) (*tools.TaskFinding, error) {
+	f := tools.TaskFinding{ID: findingID}
+	err := s.QueryRowContext(ctx, `
+		SELECT COALESCE(node_id, 0), COALESCE(status, ''), COALESCE(worker, ''), created_at,
+		       dismissed, COALESCE(merged_into, 0)
+		FROM findings WHERE id = $1 AND task_id = $2`, findingID, taskID).
+		Scan(&f.NodeID, &f.Status, &f.Worker, &f.CreatedAt, &f.Dismissed, &f.MergedInto)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &f, nil
+}
+
+// BindFindingEvidence records that evidenceID backs findingID. The evidence id
+// is unique in the table, so two calls running at once cannot both bind one
+// capture: the second conflicts, changes nothing because the finding it names
+// is not the one holding the capture, and is told which finding holds it.
+// Binding the same capture to the same finding again updates its role and
+// position, which is how a proof becomes a verification.
+//
+// The insert locks the finding and rechecks that it is live, so a dismissal or
+// a merge that commits between the tool's read and this write cannot leave the
+// capture on a finding that backs nothing: the insert waits for the merge and
+// then inserts nothing. When it inserts nothing, the finding is read again so
+// the error names the dismissal or the finding the merge kept.
+func (s *Store) BindFindingEvidence(ctx context.Context, taskID, findingID int64, evidenceID, role string, position int) error {
+	res, err := s.ExecContext(ctx, `
+		INSERT INTO finding_evidence_bindings (finding_id, evidence_id, role, position)
+		SELECT id, $2, $3, $4 FROM findings
+		WHERE id = $1 AND task_id = $5 AND merged_into IS NULL AND NOT dismissed
+		FOR KEY SHARE
+		ON CONFLICT (evidence_id) DO UPDATE
+		SET role = EXCLUDED.role, position = EXCLUDED.position
+		WHERE finding_evidence_bindings.finding_id = EXCLUDED.finding_id`,
+		findingID, evidenceID, role, position, taskID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		return nil
+	}
+	finding, err := s.TaskFinding(ctx, taskID, findingID)
+	if err != nil {
+		return err
+	}
+	switch {
+	case finding == nil:
+		return fmt.Errorf("finding %d not found", findingID)
+	case finding.Dismissed:
+		return tools.FindingDismissedError{FindingID: findingID}
+	case finding.MergedInto != 0:
+		live, err := s.LiveFinding(ctx, taskID, findingID)
+		if err != nil {
+			return err
+		}
+		if live == 0 {
+			live = finding.MergedInto
+		}
+		return tools.FindingMergedError{FindingID: findingID, MergedInto: live}
+	}
+	holder, err := s.EvidenceBindingFinding(ctx, taskID, evidenceID)
+	if err != nil {
+		return err
+	}
+	if holder != 0 {
+		return tools.EvidenceAlreadyBoundError{FindingID: holder}
+	}
+	return fmt.Errorf("finding %d not found", findingID)
+}
+
+// LiveFinding returns the finding that holds findingID's evidence now: a
+// finding merged into another is followed through merged_into, so a chain of
+// merges ends at the finding that still stands. It returns 0 when taskID has no
+// finding findingID.
+func (s *Store) LiveFinding(ctx context.Context, taskID, findingID int64) (int64, error) {
+	seen := make(map[int64]bool, 4)
+	for findingID != 0 {
+		if seen[findingID] {
+			return 0, fmt.Errorf("finding %d is merged into itself", findingID)
+		}
+		seen[findingID] = true
+		var mergedInto *int64
+		err := s.QueryRowContext(ctx, `
+			SELECT merged_into FROM findings WHERE id = $1 AND task_id = $2`,
+			findingID, taskID).Scan(&mergedInto)
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, nil
+		}
+		if err != nil {
+			return 0, err
+		}
+		if mergedInto == nil {
+			return findingID, nil
+		}
+		findingID = *mergedInto
+	}
+	return 0, nil
+}
+
+func (s *Store) ListFindingEvidence(ctx context.Context, findingID int64) ([]tools.EvidenceBinding, error) {
+	rows, err := s.QueryContext(ctx, `
+		SELECT id, finding_id, evidence_id, role, position
+		FROM finding_evidence_bindings
+		WHERE finding_id = $1
+		ORDER BY position, id`, findingID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []tools.EvidenceBinding
+	for rows.Next() {
+		var b tools.EvidenceBinding
+		if err := rows.Scan(&b.ID, &b.FindingID, &b.EvidenceID, &b.Role, &b.Position); err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListFindingEvidenceByFinding(ctx context.Context, findingIDs []int64) (map[int64][]tools.EvidenceBinding, error) {
+	out := make(map[int64][]tools.EvidenceBinding)
+	if len(findingIDs) == 0 {
+		return out, nil
+	}
+	rows, err := s.QueryContext(ctx, `
+		SELECT id, finding_id, evidence_id, role, position
+		FROM finding_evidence_bindings
+		WHERE finding_id = ANY($1)
+		ORDER BY finding_id, position, id`, findingIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var b tools.EvidenceBinding
+		if err := rows.Scan(&b.ID, &b.FindingID, &b.EvidenceID, &b.Role, &b.Position); err != nil {
+			return nil, err
+		}
+		out[b.FindingID] = append(out[b.FindingID], b)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) FindingEvidenceCount(ctx context.Context, findingID int64) (int, error) {
+	var count int
+	err := s.QueryRowContext(ctx, `SELECT COUNT(*) FROM finding_evidence_bindings WHERE finding_id = $1`, findingID).Scan(&count)
+	return count, err
+}
+
+// EvidenceBindingFinding returns the finding of taskID that evidenceID is
+// already bound to, or 0. A capture backs one finding: two findings claiming
+// the same output would let one reproduction prove both.
+func (s *Store) EvidenceBindingFinding(ctx context.Context, taskID int64, evidenceID string) (int64, error) {
+	var findingID int64
+	err := s.QueryRowContext(ctx, `
+		SELECT b.finding_id FROM finding_evidence_bindings b
+		JOIN findings f ON f.id = b.finding_id
+		WHERE b.evidence_id = $1 AND f.task_id = $2
+		ORDER BY b.id LIMIT 1`, evidenceID, taskID).Scan(&findingID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return findingID, nil
+}
+
 // FindPotentialDuplicates returns the live findings of an exploration that may
 // describe the same issue as a new finding. It is advisory, so it errs on the
 // side of listing a candidate rather than missing one.
@@ -585,6 +764,9 @@ func (s *Store) mergeFindings(ctx context.Context, taskID, primaryID int64, seco
 		if err := copyTrafficBindingsTx(ctx, tx, secID, rootID); err != nil {
 			return nil, err
 		}
+		if err := moveFindingEvidenceTx(ctx, tx, secID, rootID); err != nil {
+			return nil, err
+		}
 	}
 
 	// A primary without an endpoint of its own takes over the fingerprint of
@@ -735,6 +917,27 @@ func copyTrafficBindingsTx(ctx context.Context, tx *sql.Tx, findingID, toFinding
 		  AND NOT EXISTS (SELECT 1 FROM finding_traffic_bindings p WHERE p.finding_id = $2 AND p.snapshot_id = s.snapshot_id)`,
 		findingID, toFinding); err != nil {
 		return fmt.Errorf("copy traffic bindings of finding %d: %w", findingID, err)
+	}
+	return nil
+}
+
+// moveFindingEvidenceTx moves the capture bindings of a merged finding to
+// toFinding, after its own and in their order, so a scanner lead whose goal
+// proofs move keeps the capture that backs it. One capture backs one finding,
+// so the rows move rather than being copied and the merged finding keeps none.
+func moveFindingEvidenceTx(ctx context.Context, tx *sql.Tx, findingID, toFinding int64) error {
+	// Postgres refuses a window function in an UPDATE's SET clause, so the
+	// rows are numbered in a subquery and the kept finding's next position is
+	// read in another, both from the statement's snapshot.
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE finding_evidence_bindings b
+		SET finding_id = $2, position = base.next + s.ord - 1
+		FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY position, id) AS ord
+		      FROM finding_evidence_bindings WHERE finding_id = $1) s,
+		     (SELECT COALESCE(MAX(position) + 1, 0) AS next
+		      FROM finding_evidence_bindings WHERE finding_id = $2) base
+		WHERE b.id = s.id`, findingID, toFinding); err != nil {
+		return fmt.Errorf("move capture bindings of finding %d: %w", findingID, err)
 	}
 	return nil
 }
