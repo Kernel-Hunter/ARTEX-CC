@@ -18,6 +18,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The Docker image now ships Claude Code 2.1.354, up from 2.1.333 (#759). With it, the `opus` and `sonnet` aliases, the defaults for chat conversations and their subagents, run Opus 5.6 and Sonnet 5.6.
 
 ### Fixed
+- `list_assets` queries on `app_name`, `method`, `service_type`, `icp` and `record_type` now filter on those fields (#773). The query language did not know them, so `method=GET` searched domain, IP, URL and page title for the text `method=GET`.
 - `delete_engagement` now also refuses the engagement `serve` started with, including after `switch_engagement`, and says to point `.artex.json` at another engagement and restart `serve` first. The REST API, web UI, chat Bash gate and executor egress rules stay on that engagement, so deleting it left them with no data (#758).
 - The Dashboard no longer crashes with `Cannot read properties of undefined (reading 'entries')` when `serve` has no engagement or its configured engagement no longer exists. `/api/engagement` leaves out `coverage` in that case, and the coverage ring read `.entries` off `undefined`; the Dashboard now defaults a missing `coverage` to an empty object, like the other engagement fields, and shows "No coverage data yet".
 
