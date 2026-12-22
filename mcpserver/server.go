@@ -38,7 +38,7 @@ type Server struct {
 	explorationID int64
 	// serveTaskID is the engagement the server started with; unlike taskID it
 	// does not change on switch_engagement.
-	serveTaskID int64
+	serveTaskID   int64
 	traffic       *traffic.Traffic
 	audit         tools.AuditEmitter
 	evidence      *evidence.Store
