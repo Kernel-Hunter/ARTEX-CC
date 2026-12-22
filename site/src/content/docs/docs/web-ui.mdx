@@ -175,6 +175,29 @@ Each conversation's `claude` loads no settings but the runner's own: it starts w
 
 Deny rules are not an OS boundary, and Claude Code checks `Bash` against them only on a best-effort basis. So the shell gets one of its own.
 
+### Extra tools
+
+A conversation's `claude` runs non-interactively, so a tool call that needs permission is refused unless the conversation started with it: the ARTEX tools have it, and `Bash` when the [chat shell](#chat-shell) is on. `WebSearch` and `WebFetch` do not, and an Intercept `allow` rule does not change that, since it only means ARTEX does not block the call. To allow them, list them in `ARTEX_CHAT_ALLOWED_TOOLS`, comma-separated, and restart `serve`:
+
+```sh
+ARTEX_CHAT_ALLOWED_TOOLS='WebSearch,WebFetch(domain:docs.example.com)'
+```
+
+It accepts only tools that run no commands and touch no files:
+
+- `WebSearch`
+- `WebFetch`, for any host
+- `WebFetch(domain:HOST)`, for one host: a full host name (`xn--` form for a Unicode one) or an IPv4 address, without a wildcard or port. It does not cover subdomains, so list each host in an entry of its own
+- `TodoWrite`, which current Claude Code versions do not offer by default and which needs no permission
+
+Anything else, an empty `WebFetch()` or `WebFetch(domain:)` included, stops `serve` at startup with an error that lists these. File tools such as `Read` and `Write` are refused because `claude` runs as the server's user, root in Docker, and the [deny rules](#chat-isolation) cover only the data directory. `Bash` is refused because `ARTEX_CHAT_SHELL` alone decides it.
+
+`WebSearch` runs on Anthropic's side, as part of `claude`'s API traffic: it reaches no target itself and does not appear in the Traffic view.
+
+`WebFetch` runs in the agent's own `claude` process, not as an executor, so `ARTEX_EXEC_EGRESS` does not cover it, and the hook does not check its URLs against the scope. With `ARTEX_AGENT_PROXY` on (the default with `--proxy`) its requests go through the recording proxy, which records them, refuses the database, link-local and cloud metadata addresses, and applies the [scope policy](/docs/configuration/#scope-policy): by default (`ARTEX_EGRESS_POLICY=alert`) a fetch outside the scope still goes through and writes a `scope.out` alert, and with `block` it gets a `403`, documentation hosts included unless `ARTEX_EGRESS_ALLOW` lists them. Without the proxy, its requests are neither recorded nor checked against the scope.
+
+Without `block`, limit `WebFetch` with domain rules as above, or add an Intercept `ask` rule on `WebFetch`; `serve` logs a warning when `WebFetch` is allowed for any host. Claude Code also lets `WebFetch` reach a built-in list of documentation hosts, such as `docs.python.org`, without permission, with or without this setting; an Intercept `ask` or `deny` rule on `WebFetch` covers those too. Fetched pages, like search results, can carry prompt injection.
+
 ### Intercept rules
 
 Every tool call a chat agent makes, ARTEX tools included, goes through a `PreToolUse` hook that asks the server first. A `Bash` call, and the command of a `capture_command_output` call, must pass the [chat shell](#chat-shell) checks, and an ARTEX tool the catalog does not mark read-only waits for the session's first usage reading like a `Bash` call (see [hold at start](/docs/hands-free/#web-ui-runner)); then the rules on the **Intercept** page apply. A rule matches by `tool_name` (an exact tool name or a glob such as `mcp__artex__*`), by `input` (text a shell command, or any other tool's JSON input or a string in it, contains; `deny` and `ask` rules also match a shell command with its quoting removed, so `rm -rf` covers `r''m -rf` and `$'rm' -rf`, while `allow` rules match the raw text only), or by `risk` (shell commands at that risk level or above: `low`, `medium` or `high`). `input` and `risk` rules read a `capture_command_output` command the way they read a `Bash` one, but a `tool_name` rule for `Bash` does not cover it, since its tool name is `mcp__artex__capture_command_output`. Of the enabled rules that match, the strictest wins: `deny` over `ask` over `allow`. A call no rule matches is allowed.
